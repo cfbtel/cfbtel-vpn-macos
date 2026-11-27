@@ -1,0 +1,13 @@
+#!/bin/bash
+# CFBTEL VPN installer: stop the running service and app before the files are replaced.
+# The tunnels that were on are kept in on.json and reconnect when the new service starts.
+LABEL=com.cfbtel.vpn.daemon
+if /bin/launchctl print "system/$LABEL" >/dev/null 2>&1; then
+	/bin/launchctl bootout "system/$LABEL" 2>/dev/null || true
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		/bin/launchctl print "system/$LABEL" >/dev/null 2>&1 || break
+		sleep 1
+	done
+fi
+/usr/bin/pkill -x "CFBTEL VPN" 2>/dev/null || true
+exit 0

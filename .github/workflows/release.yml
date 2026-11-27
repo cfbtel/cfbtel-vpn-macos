@@ -1,0 +1,131 @@
+name: Build and release CFBTEL VPN for Mac
+
+# Publishing = change Number in internal/version/version.go on main and push (or run this workflow by hand).
+# Builds one universal installer (Apple silicon + Intel), installs and tests it on a GitHub Mac, then creates
+# GitHub release vX.Y.Z with CFBTEL-VPN-X.Y.Z.pkg and its .sha256. Installed apps check releases/latest once a day.
+#
+# Secrets (Settings → Secrets and variables → Actions):
+#   CFBTEL_PORTAL_URL  https://<staff VPN page host> (required: Sign in opens it)
+# Apple signing and notarization (optional; without them the app is ad-hoc signed and the installer unsigned,
+# so people open it once with System Settings → Privacy & Security → Open Anyway):
+#   APPLE_DEVELOPER_ID_APP_P12        base64 of the "Developer ID Application" certificate + key (.p12)
+#   APPLE_DEVELOPER_ID_INSTALLER_P12  base64 of the "Developer ID Installer" certificate + key (.p12)
+#   APPLE_P12_PASSWORD                password of both .p12 files
+#   APPLE_NOTARY_KEY                  base64 of an App Store Connect API key (.p8) with Developer access
+#   APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER  that key's ID and issuer ID
+# Actions are pinned to commit SHAs (organization policy).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - internal/version/version.go
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CFBTEL_PORTAL_URL: ${{ secrets.CFBTEL_PORTAL_URL }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Version
+        id: v
+        run: |
+          n=$(sed -n 's/.*Number *= *"\([0-9.]*\)".*/\1/p' internal/version/version.go)
+          echo "number=$n" >> "$GITHUB_OUTPUT"
+          if gh release view "v$n" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"; echo "Release v$n exists: nothing to do."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -z "$CFBTEL_PORTAL_URL" ]; then echo "::error::The CFBTEL_PORTAL_URL secret is not set"; exit 1; fi
+
+      - name: Apple certificates
+        if: steps.v.outputs.exists == 'false'
+        env:
+          APP_P12: ${{ secrets.APPLE_DEVELOPER_ID_APP_P12 }}
+          INSTALLER_P12: ${{ secrets.APPLE_DEVELOPER_ID_INSTALLER_P12 }}
+          P12_PASSWORD: ${{ secrets.APPLE_P12_PASSWORD }}
+        run: |
+          if [ -z "$APP_P12" ] || [ -z "$INSTALLER_P12" ]; then
+            echo "::warning::No Apple Developer ID certificates: publishing an ad-hoc signed app and an unsigned installer."
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KCPW=$(openssl rand -hex 16)
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          echo "$APP_P12" | base64 --decode > "$RUNNER_TEMP/app.p12"
+          echo "$INSTALLER_P12" | base64 --decode > "$RUNNER_TEMP/installer.p12"
+          security import "$RUNNER_TEMP/app.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security import "$RUNNER_TEMP/installer.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/productbuild
+          rm -f "$RUNNER_TEMP/app.p12" "$RUNNER_TEMP/installer.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          APP_ID=$(security find-identity -v -p codesigning "$KC" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+          INST_ID=$(security find-identity -v "$KC" | sed -n 's/.*"\(Developer ID Installer: [^"]*\)".*/\1/p' | head -1)
+          [ -n "$APP_ID" ] && [ -n "$INST_ID" ] || { echo "::error::Developer ID identities not found in the .p12 files"; exit 1; }
+          echo "Signing as: $APP_ID / $INST_ID"
+          echo "CFBTEL_SIGN_APP=$APP_ID" >> "$GITHUB_ENV"
+          echo "CFBTEL_SIGN_INSTALLER=$INST_ID" >> "$GITHUB_ENV"
+
+      - name: Unit tests
+        if: steps.v.outputs.exists == 'false'
+        run: go test ./internal/...
+
+      - name: Build the installer
+        if: steps.v.outputs.exists == 'false'
+        run: ./scripts/build.sh
+
+      - name: Notarize
+        if: steps.v.outputs.exists == 'false' && env.CFBTEL_SIGN_INSTALLER != ''
+        env:
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          if [ -z "$NOTARY_KEY" ]; then echo "::warning::No APPLE_NOTARY_KEY: the installer is signed but not notarized."; exit 0; fi
+          echo "$NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          PKG=$(ls dist/CFBTEL-VPN-*.pkg)
+          xcrun notarytool submit "$PKG" --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait --timeout 30m
+          rm -f "$RUNNER_TEMP/notary.p8"
+          xcrun stapler staple "$PKG"
+          (cd dist && shasum -a 256 "$(basename "$PKG")" > "$(basename "$PKG").sha256")
+          spctl --assess --type install --verbose=2 "$PKG"
+
+      - name: Install and test
+        if: steps.v.outputs.exists == 'false'
+        run: |
+          sudo installer -pkg dist/CFBTEL-VPN-*.pkg -target /
+          sleep 3
+          test -S /var/run/com.cfbtel.vpn.sock
+          go build -o /tmp/vpntest ./tools/vpntest
+          sudo /tmp/vpntest
+          sudo "/Applications/CFBTEL VPN.app/Contents/Resources/uninstall.sh"
+
+      - name: Publish
+        if: steps.v.outputs.exists == 'false'
+        run: |
+          n=${{ steps.v.outputs.number }}
+          notes=$(awk -v v="## $n" 'index($0, v)==1 {on=1; next} /^## / && on {exit} on' CHANGELOG.md)
+          if [ -n "$CFBTEL_SIGN_INSTALLER" ]; then
+            open="Open the installer and follow the steps."
+          else
+            open="This build isn't notarized by Apple yet. Open the installer; if macOS says it can't be checked, open System Settings → Privacy & Security and click **Open Anyway** (once)."
+          fi
+          printf '%s\n\n### Install\n\nDownload **CFBTEL-VPN-%s.pkg** (Apple silicon and Intel, macOS 11 or later). %s\nThen click **Sign in to CFBTEL** in the app.\n\nInstalled copies offer this update by themselves.\n' "$notes" "$n" "$open" > "$RUNNER_TEMP/notes.md"
+          gh release create "v$n" dist/CFBTEL-VPN-$n.pkg dist/CFBTEL-VPN-$n.pkg.sha256 \
+            --repo "$GITHUB_REPOSITORY" --title "CFBTEL VPN for Mac $n" --notes-file "$RUNNER_TEMP/notes.md" --latest

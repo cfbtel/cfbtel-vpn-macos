@@ -1,0 +1,83 @@
+# Builds the Mac installer (ad-hoc signed), installs it on a GitHub Mac, and tests it end to end:
+# a test office over WireGuard on 127.0.0.1, a web page and DNS through the tunnel, DNS restored after.
+# Takes a screenshot of the app while connected. Publishes nothing; releases are made by release.yml.
+name: Check build and test (no release)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - README.md
+      - CHANGELOG.md
+      - internal/version/version.go
+      - .github/workflows/release.yml
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Unit tests
+        run: go test ./internal/...
+
+      - name: Build the installer
+        run: ./scripts/build.sh
+
+      - name: Install
+        run: |
+          sudo installer -pkg dist/CFBTEL-VPN-*.pkg -target /
+          sleep 3
+          sudo launchctl print system/com.cfbtel.vpn.daemon | head -20
+          test -S /var/run/com.cfbtel.vpn.sock
+          /Library/PrivilegedHelperTools/com.cfbtel.vpn.daemon --version
+          codesign --verify --strict "/Applications/CFBTEL VPN.app"
+
+      - name: End-to-end test
+        run: |
+          go build -o /tmp/vpntest ./tools/vpntest
+          sudo /tmp/vpntest -hold 90s > /tmp/vpntest.log 2>&1 &
+          for i in $(seq 1 60); do [ -f /tmp/vpntest.ready ] && break; grep -q RESULT /tmp/vpntest.log && break; sleep 1; done
+          mkdir -p shots
+          if [ -f /tmp/vpntest.ready ]; then
+            open "/Applications/CFBTEL VPN.app"
+            sleep 2
+            osascript -e 'tell application "CFBTEL VPN" to activate' || true
+            sleep 4
+            screencapture -x shots/connected.png || true
+          fi
+          sudo touch /tmp/vpntest.done
+          wait || true
+          cat /tmp/vpntest.log
+          sleep 3
+          screencapture -x shots/disconnected.png || true
+          grep -q "RESULT: all checks passed" /tmp/vpntest.log
+
+      - name: Service log
+        if: always()
+        run: sudo cat "/Library/Logs/CFBTEL VPN.log" || true
+
+      - name: Uninstall
+        run: |
+          sudo "/Applications/CFBTEL VPN.app/Contents/Resources/uninstall.sh"
+          test ! -e "/Applications/CFBTEL VPN.app"
+          if sudo launchctl print system/com.cfbtel.vpn.daemon >/dev/null 2>&1; then echo "service still loaded"; exit 1; fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: cfbtel-vpn-macos-check
+          path: |
+            shots/
+            dist/*.pkg
+          retention-days: 14

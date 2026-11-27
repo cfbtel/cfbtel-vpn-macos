@@ -1,0 +1,23 @@
+#!/bin/bash
+# CFBTEL VPN installer: start the background service and open the app for the person who installed it.
+LABEL=com.cfbtel.vpn.daemon
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+HELPER=/Library/PrivilegedHelperTools/$LABEL
+
+/usr/sbin/chown root:wheel "$PLIST" "$HELPER"
+/bin/chmod 644 "$PLIST"
+/bin/chmod 755 "$HELPER"
+/usr/bin/xattr -d com.apple.quarantine "$HELPER" 2>/dev/null || true
+
+/bin/launchctl bootout "system/$LABEL" 2>/dev/null || true
+/bin/launchctl bootstrap system "$PLIST"
+/bin/launchctl enable "system/$LABEL"
+/bin/launchctl kickstart -k "system/$LABEL" 2>/dev/null || true
+
+# Open the app in the signed-in person's session (not when installed remotely with no one signed in).
+USER_NAME=$(/usr/bin/stat -f %Su /dev/console)
+if [ -n "$USER_NAME" ] && [ "$USER_NAME" != "root" ] && [ "$USER_NAME" != "loginwindow" ]; then
+	USER_ID=$(/usr/bin/id -u "$USER_NAME")
+	/bin/launchctl asuser "$USER_ID" /usr/bin/sudo -u "$USER_NAME" /usr/bin/open -g "/Applications/CFBTEL VPN.app" || true
+fi
+exit 0
