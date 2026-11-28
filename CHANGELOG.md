@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+* **Signed by CFBTEL and notarized by Apple.** The installer and the app carry CFBTEL's Apple Developer ID, so
+  macOS opens them like any other trusted app: no "can't be checked" message and no Open Anyway step.
+* Installed copies of 1.0.0 offer this update by themselves.
+
 ## 1.0.0
 
 First release of CFBTEL VPN for Mac.

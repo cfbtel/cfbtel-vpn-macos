@@ -11,8 +11,8 @@ independent app by CFBTEL and is not endorsed by the WireGuard project. The Wind
 Download `CFBTEL-VPN-<version>.pkg` from the [latest release](https://github.com/cfbtel/cfbtel-vpn-macos/releases/latest)
 (or from the CFBTEL VPN page) and open it. The app opens when the installer finishes: click **Sign in to CFBTEL**.
 
-Until the builds are signed and notarized by Apple, macOS asks once: open **System Settings → Privacy & Security**
-and click **Open Anyway** next to the CFBTEL VPN message, then open the installer again.
+Since 1.0.1 the installer and the app are signed with CFBTEL's Apple Developer ID and notarized by Apple, so macOS
+opens them without warnings. (1.0.0 was unsigned and needed **Open Anyway** once.)
 
 Remove it with `sudo "/Applications/CFBTEL VPN.app/Contents/Resources/uninstall.sh"` (add `--keep-offices` to keep
 the offices for a reinstall).
